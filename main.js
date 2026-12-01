@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { browserCheckin } from './browser-checkin.js'
 
 // ========== 工具函数：敏感信息脱敏 ==========
 const mask = (str, startLen = 4, endLen = 4) => {
@@ -28,22 +29,53 @@ const EXCELLENT_DELAY_MAX_MS = 5000 // 前端评级 excellent 上限（<=5s）
 const checkinProof = (nonce) =>
   createHash('sha256').update(`${nonce}.${PROOF_SALT}`, 'utf8').digest('hex')
 
-// ========== 积分构成还原 ==========
-// 逆向自 renderPointsBreakdown()：
-//   最终积分 = Base + Plan 加成 + Streak 加成 + Cable 加成
-//   Plan  : vip==31 -> +1 | vip==41 -> +1.5 | vip==51 -> +2
-//   Streak: >7 天 -> +1 | >14 天 -> +2
-//   Cable : IQI quality.score  <80 -> +8 | <85 -> +5 | <90 -> +3 | <=95 -> +2 | >95 -> +1
-const planBonus = (vip) => (Number(vip) === 31 ? 1 : Number(vip) === 41 ? 1.5 : Number(vip) === 51 ? 2 : 0)
-const streakBonus = (streak) => (Number(streak) > 14 ? 2 : Number(streak) > 7 ? 1 : 0)
-const cableBonus = (score) => {
+// ========== 积分构成（一律以服务端下发为准） ==========
+// 签到响应里的 breakdown 字段由服务端结算生成，前端结算卡片直接渲染它，
+// 逆向自 renderSettlement()：
+//   points  = base + level + streak + cable + lucky + site + exitIp
+//   base    随机基础分（每日必给，非固定值）
+//   level   套餐加成（Pro +1 / Team +1.5 / Enterprise +2）
+//   streak  连续签到加成（>7 天 +1，>=15 天 +2）
+//   cable   光缆加成，取值见 /api/user/network-insight 的 current.cablePoints
+//   lucky   幸运加成；site 站点加成；exitIp 出口 IP 加成
+// 注意：不要再用本地公式反推积分构成。此前用「Base1 + 套餐 + 连续 + 光缆」
+// 估算理论下限，光缆档位阈值写的是 80/85/90/95，与服务端实际档位
+// （90/95/100/110/131，档位分值 9/7/5/3/2/1）不符，会把正常得分误判为异常，
+// 也会把实际加成显示成错误数值。
+const BREAKDOWN_ORDER = [
+  ['base', '基础'],
+  ['level', '套餐'],
+  ['streak', '连续'],
+  ['cable', '光缆'],
+  ['lucky', '幸运'],
+  ['site', '站点'],
+  ['exitIp', '出口IP'],
+]
+
+const toNum = (v) => {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+
+const formatBreakdown = (bd) => {
+  if (!bd) return ''
+  return BREAKDOWN_ORDER.map(([key, label]) => [label, toNum(bd[key])])
+    .filter(([, v]) => v !== 0)
+    .map(([label, v]) => `${label}+${v}`)
+    .join(' / ')
+}
+
+const breakdownSum = (bd) => BREAKDOWN_ORDER.reduce((sum, [key]) => sum + toNum(bd?.[key]), 0)
+
+// 光缆档位兜底换算：服务端 tiers 与前端判定边界一致（[90,95,100,110,131]）
+const cablePointsByTiers = (score, tiers) => {
   const s = Number(score)
-  if (!s || s <= 0) return 0
-  if (s < 80) return 8
-  if (s < 85) return 5
-  if (s < 90) return 3
-  if (s <= 95) return 2
-  return 1
+  if (!Number.isFinite(s) || !Array.isArray(tiers) || !tiers.length) return null
+  const bounds = [90, 95, 100, 110, 131]
+  for (let i = 0; i < bounds.length; i++) {
+    if (s < bounds[i]) return toNum(tiers[i]?.points) || null
+  }
+  return toNum(tiers[tiers.length - 1]?.points) || null
 }
 
 // ========== 判定辅助：服务端是否「看起来成功、实际降级」 ==========
@@ -214,6 +246,13 @@ const doCheckin = async (domain, headers) => {
   }
   const ttl = Number(ch.ttl) || 300000
   console.log(`  挑战已获取: nonce=${mask(String(ch.nonce), 6, 4)} ttl=${ttl}ms`)
+  // 诊断：打印挑战响应的完整结构（nonce 脱敏）。
+  // 服务端 2026-11-14 起在签到返回 code=5 / reason=turnstile，
+  // 需要确认挑战接口是否已经下发 sitekey / turnstile 之类的新字段。
+  console.log(
+    '  挑战响应结构: ' +
+      JSON.stringify(ch, (k, v) => (k === 'nonce' ? mask(String(v), 6, 4) : v))
+  )
 
   // 2) 等待人类反应时间（前端下限 2500ms，落在 excellent 档 <=5s）
   const wait = MIN_HUMAN_DELAY_MS + 300 + Math.floor(Math.random() * 1700)
@@ -230,7 +269,149 @@ const doCheckin = async (domain, headers) => {
     body: JSON.stringify({ token: domain, nonce: ch.nonce, proof }),
   })
   if (!res.ok) throw new Error(`签到接口HTTP错误: ${res.status} ${res.statusText}`)
-  return res.json()
+  const body = await res.json()
+  if (body?.code !== 0) {
+    // 诊断：Cloudflare 拦截时通常会带 cf-mitigated 头，可据此区分「业务拒绝」与「风控拦截」
+    console.log(
+      `  签到失败响应头: cf-mitigated=${res.headers.get('cf-mitigated') || '-'}` +
+        ` server=${res.headers.get('server') || '-'}` +
+        ` cf-ray=${res.headers.get('cf-ray') || '-'}`
+    )
+    console.log(`  签到失败响应体: ${JSON.stringify(body)}`)
+  }
+  return body
+}
+
+// ========== 浏览器兜底通道 ==========
+// 服务端对签到增加了 Cloudflare Turnstile 校验，令牌由浏览器执行 JS 后签发，
+// 纯 HTTP 请求拿不到（返回 code=5 / reason=turnstile）。这里用一个真实
+// Chromium 走完整协议，成功后返回与 HTTP 接口同构的响应体，主流程无需分支。
+const runBrowserChannel = async (domain, account, tag) => {
+  const headedFlag = String(process.env.BROWSER_HEADED || '').toLowerCase()
+  const headless = !(headedFlag === '1' || headedFlag === 'true')
+  const clickFlag = String(process.env.BROWSER_CLICK || '').toLowerCase()
+  const interactive = clickFlag === '1' || clickFlag === 'true'
+  console.log(`[${tag}] 启动浏览器通道（${headless ? 'headless' : 'headed'}，交互点击=${interactive}）`)
+  const body = await browserCheckin({
+    domain,
+    cookie: account.cookie,
+    ua: account.ua,
+    headless,
+    interactive,
+  })
+  return body
+}
+
+// ========== 网络质量指数（光缆加成的权威来源） ==========
+// /api/user/network-insight 返回：
+//   data.current = { score, level, cablePoints, ... }
+//   data.tiers   = [{ label:'90–94', points:7 }, ...]
+// cablePoints 就是本次签到可拿到的光缆加成，直接采用，不做本地换算。
+const getNetworkInsight = async (domain, headers) => {
+  const res = await fetch(`https://${domain}/api/user/network-insight`, { method: 'GET', headers })
+  if (!res.ok) throw new Error(`network-insight HTTP错误: ${res.status}`)
+  const body = await res.json()
+  if (body?.code !== 0) throw new Error(`network-insight 返回异常 (code=${body?.code})`)
+  const cur = body?.data?.current || {}
+  return {
+    score: cur.score ?? null,
+    level: cur.level ?? null,
+    cablePoints: cur.cablePoints ?? null,
+    tiers: body?.data?.tiers || [],
+  }
+}
+
+// ========== 签到时间窗口守候 ==========
+// GitHub Actions 的 schedule 只会「推迟」，永远不会提前：本仓库实测延迟 0～8.2 小时，
+// 中位数约 4.6 小时，且官方不承诺任何上限。这带来两个硬约束：
+//   1) cron 必须提前触发，把「最晚落点」压在当天之内。一旦跨过北京零点，
+//      这次签到会被算到第二天，等于今天漏签、明天顶掉，净亏一天积分。
+//   2) 想让签到固定在 IQI 较低的晚间，就不能依赖 cron 自身的落点，
+//      只能在进程内部把时间「等」到位。
+// 于是：cron 定在北京 14:20 触发（UTC 06:20），脚本启动后等到北京 19:30 再签。
+//   最早 14:20 触发 → 原地等 5 小时 10 分 → 19:30 签到
+//   最晚 22:32 触发 → 已过窗口 → 立即签到 → 22:32 签到
+//   两种落点都在当天之内，且都落在晚间低值区。
+// 目标时刻可用环境变量 CHECKIN_WINDOW_START=HH:MM 覆盖，留空则用默认 19:30。
+const BJ_OFFSET_MS = 8 * 3600 * 1000
+const MAX_WAIT_MS = 5.5 * 3600 * 1000 // 单 job 上限 6 小时，留 30 分钟给安装与签到
+
+const pad2 = (n) => String(n).padStart(2, '0')
+
+// 用 UTC 取值器读出「北京时间」的各分量，避免受 runner / 本机时区影响
+const bjParts = (ts = Date.now()) => {
+  const d = new Date(ts + BJ_OFFSET_MS)
+  return {
+    y: d.getUTCFullYear(),
+    mo: d.getUTCMonth() + 1,
+    d: d.getUTCDate(),
+    h: d.getUTCHours(),
+    mi: d.getUTCMinutes(),
+    s: d.getUTCSeconds(),
+  }
+}
+
+const bjStamp = (ts) => {
+  const p = bjParts(ts)
+  return `${p.y}-${pad2(p.mo)}-${pad2(p.d)} ${pad2(p.h)}:${pad2(p.mi)}:${pad2(p.s)}`
+}
+
+const parseWindowStart = () => {
+  const raw = String(process.env.CHECKIN_WINDOW_START || '19:30').trim()
+  const m = /^(\d{1,2}):(\d{2})$/.exec(raw)
+  if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) {
+    console.log(`[时间窗口] CHECKIN_WINDOW_START="${raw}" 不是合法的 HH:MM，已回退默认 19:30`)
+    return { h: 19, m: 30 }
+  }
+  return { h: Number(m[1]), m: Number(m[2]) }
+}
+
+const waitForWindow = async () => {
+  // 手动触发（workflow_dispatch）语义是「现在就要签」——补签、排障、验证都走这条路，
+  // 不该被窗口守候拦住白等几个小时。定时触发才走守候逻辑。
+  if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
+    console.log(`[时间窗口] 本次为手动触发，跳过守候，立即签到（北京 ${bjStamp()}）`)
+    return
+  }
+  const { h, m } = parseWindowStart()
+  const p = bjParts()
+  const nowMs = ((p.h * 60 + p.mi) * 60 + p.s) * 1000
+  const targetMs = (h * 60 + m) * 60 * 1000
+  const waitMs = targetMs - nowMs
+
+  if (waitMs <= 0) {
+    console.log(`[时间窗口] 当前北京 ${bjStamp()}，已过窗口起点 ${pad2(h)}:${pad2(m)}，立即执行签到`)
+    return
+  }
+  if (waitMs > MAX_WAIT_MS) {
+    console.log(
+      `[时间窗口] 当前北京 ${bjStamp()}，距 ${pad2(h)}:${pad2(m)} 还有 ${(waitMs / 3600000).toFixed(2)} 小时，` +
+        `超出单 job 6 小时的安全等待范围，改为立即签到`
+    )
+    if (p.h < 6) {
+      console.log(
+        '[时间窗口] ⚠️  本次触发已跨过北京零点，说明这一轮延迟超出预期（实测长尾 8.2 小时）。' +
+          '签到会记在今天，昨天那份需要到网页端手动补签。'
+      )
+    }
+    return
+  }
+
+  console.log(
+    `[时间窗口] 当前北京 ${bjStamp()}，原地等待 ${(waitMs / 60000).toFixed(1)} 分钟，到 ${pad2(h)}:${pad2(m)} 再签到`
+  )
+  const deadline = Date.now() + waitMs
+  // 每 10 分钟打一行心跳，长时间静默容易被误判成卡死
+  while (Date.now() < deadline - 10 * 60 * 1000) {
+    await sleep(10 * 60 * 1000)
+    const left = Math.round((deadline - Date.now()) / 60000)
+    if (left > 0) {
+      console.log(`[时间窗口] 心跳：距签到还有约 ${left} 分钟（北京 ${bjStamp()}）`)
+    }
+  }
+  const rest = deadline - Date.now()
+  if (rest > 0) await sleep(rest)
+  console.log(`[时间窗口] 已到窗口起点，北京 ${bjStamp()}，开始签到`)
 }
 
 // ========== GLaDOS 签到核心逻辑 ==========
@@ -283,8 +464,24 @@ const glados = async () => {
       console.log(`[${tag}] UA(${account.uaSource}): ${mask(ua, 8, 8)}`)
 
       // 1. 带挑战签到
-      console.log(`[${tag}] 正在执行签到请求（含 challenge）...`)
-      const action = await doCheckin(domain, headers)
+      //    Turnstile 校验无法用纯 HTTP 通过，命中时自动切浏览器通道；
+      //    FORCE_BROWSER=true / --browser 可跳过 HTTP 直接走浏览器（排障用）。
+      const forceBrowser =
+        process.argv.includes('--browser') ||
+        String(process.env.FORCE_BROWSER || '').toLowerCase() === 'true'
+      console.log(
+        `[${tag}] 正在执行签到请求（${forceBrowser ? '浏览器通道' : 'HTTP + challenge'}）...`
+      )
+      let action
+      if (forceBrowser) {
+        action = await runBrowserChannel(domain, account, tag)
+      } else {
+        action = await doCheckin(domain, headers)
+        if (action?.code === 5 && action?.reason === 'turnstile') {
+          console.log(`[${tag}] 🛡️ 服务端要求 Cloudflare Turnstile，HTTP 通道无法满足，切换浏览器通道`)
+          action = await runBrowserChannel(domain, account, tag)
+        }
+      }
       console.log(`[${tag}] 签到接口响应码: ${action?.code ?? '无'}`)
 
       const alreadyCheckedIn = action?.code === 1
@@ -301,13 +498,26 @@ const glados = async () => {
         )
       }
       let gained = null
+      let breakdown = null
       if (alreadyCheckedIn) {
         console.log(`[${tag}] 今日已签到过，继续查询剩余天数与积分...`)
       } else {
         gained = Number(action?.points)
+        breakdown = action?.breakdown || action?.settlement || null
         console.log(
           `[${tag}] 本次获得积分: ${Number.isFinite(gained) ? gained + ' 分' : '未返回'} | 服务端消息: ${action?.message || ''}`
         )
+        if (breakdown) {
+          console.log(
+            `[${tag}] 🧾 服务端结算: 总计+${toNum(breakdown.points ?? gained)} = ${
+              formatBreakdown(breakdown) || '无加成项'
+            }`
+          )
+        } else {
+          console.log(
+            `[${tag}] ℹ️ 签到响应未带 breakdown，无法展示逐项构成；响应字段: ${Object.keys(action || {}).join(',')}`
+          )
+        }
       }
 
       // 2. 账号状态
@@ -338,56 +548,58 @@ const glados = async () => {
         console.log(`[${tag}] 💰 当前积分: ${currentPoints} 点 | 连续签到: ${streak} 天`)
         pointsSummary.push(`账号${accountNo}(${account.envName}): ${currentPoints} 点 / 连续 ${streak} 天`)
 
-        // 4. 光缆质量指数（决定 Cable 档加成，最高 +8）
-        let iqiScore = null
+        // 4. 光缆加成：以服务端 network-insight 的 cablePoints 为准
+        let cable = null
         try {
-          const iqiRes = await fetch(`https://${domain}/api/user/iqi`, { method: 'GET', headers })
-          const iqi = await iqiRes.json()
-          console.log(`[${tag}] IQI 接口: http=${iqiRes.status} code=${iqi?.code ?? '无'}`)
-          if (iqi?.code === 0) {
-            // 实测结构：{ code:0, data:{ quality:{ score, level }, bandwidth, latency, benchmark } }
-            iqiScore =
-              iqi?.data?.quality?.score ?? iqi?.quality?.score ?? iqi?.data?.score ?? null
-            if (iqiScore == null) {
-              console.log(`[${tag}] IQI 返回结构: ${JSON.stringify(iqi).slice(0, 300)}`)
-            } else {
-              console.log(`[${tag}] IQI 光缆指数: ${iqiScore} (${iqi?.data?.quality?.level || '?'})`)
-            }
-          } else {
-            console.log(`[${tag}] IQI 取值失败: ${iqi?.message || '未知'} (code=${iqi?.code})`)
+          const insight = await getNetworkInsight(domain, headers)
+          cable = insight.cablePoints
+          let cableNote = ''
+          if (cable == null && insight.score != null) {
+            cable = cablePointsByTiers(insight.score, insight.tiers)
+            cableNote = '（由 tiers 兜底换算）'
           }
-        } catch (iqiErr) {
-          console.log(`[${tag}] IQI 请求异常: ${iqiErr.message}`)
-        }
-        const pB = planBonus(status?.data?.vip ?? status?.vip)
-        const sB = streakBonus(streak)
-        const cB = cableBonus(iqiScore)
-        bonusLine =
-          `套餐+${pB} / 连续+${sB} / 光缆+${cB}` +
-          (iqiScore != null ? `（IQI=${iqiScore}）` : '（IQI 未取到）')
-        console.log(`[${tag}] 📈 加成构成: ${bonusLine}`)
-        if (iqiScore != null) {
-          if (iqiScore < 80) {
-            console.log(`[${tag}] 🎯 当前光缆指数处于低谷，Cable 加成已达最高档 +8`)
-          } else if (iqiScore < 85) {
-            console.log(`[${tag}] 光缆指数 ${iqiScore}，Cable 为 +5 档（低于 80 才能拿到 +8）`)
+          console.log(
+            `[${tag}] 光缆指数: ${insight.score ?? '未取到'} (${insight.level ?? '?'}) | 光缆加成: ${
+              cable == null ? '未取到' : '+' + cable
+            }${cableNote}`
+          )
+          if (insight.tiers.length) {
+            console.log(
+              `[${tag}] 档位表: ${insight.tiers.map((t) => `${t.label}:+${t.points}`).join(' | ')}`
+            )
           }
+        } catch (insightErr) {
+          console.log(`[${tag}] ℹ️ 光缆指数获取失败: ${insightErr.message}`)
         }
 
-        // 5. 交叉校验：识别「接口成功但实际降级」的情况
-        const expectedMin = 1 + pB + sB + cB
-        if (!alreadyCheckedIn && Number.isFinite(gained)) {
-          if (gained < expectedMin) {
+        // 5. 结算校验：只核对服务端给的 breakdown，不再用本地公式反推下限
+        if (breakdown) {
+          const declared = toNum(breakdown.points ?? gained)
+          const summed = breakdownSum(breakdown)
+          bonusLine = formatBreakdown(breakdown)
+          console.log(`[${tag}] 📈 积分构成: ${bonusLine || '无加成项'} → 合计 ${summed} 分`)
+          if (!alreadyCheckedIn && Number.isFinite(gained) && declared !== gained) {
             anomalies.push({
-              level: 'critical',
-              text: `得分低于理论下限：实得 ${gained} 分 < ${expectedMin} 分（Base1+套餐${pB}+连续${sB}+光缆${cB}）`,
+              level: 'warning',
+              text: `结算明细总计 ${declared} 分与接口返回的 ${gained} 分不一致`,
+            })
+          }
+          if (Math.abs(summed - declared) > 1e-6) {
+            anomalies.push({
+              level: 'warning',
+              text: `结算明细各分项之和 ${summed} 与总计 ${declared} 不一致，可能存在未识别的加成项`,
             })
             console.log(
-              `[${tag}] 🚨 得分异常: ${gained} 分低于理论下限 ${expectedMin} 分，存在加成项未生效`
+              `[${tag}] ⚠️ 分项之和 ${summed} 与总计 ${declared} 不一致，前端可能新增了加成项`
             )
-          } else {
-            console.log(`[${tag}] ✅ 得分校验通过: ${gained} ≥ 理论下限 ${expectedMin}`)
           }
+        } else if (cable != null && !alreadyCheckedIn) {
+          bonusLine = `光缆+${cable}`
+          console.log(
+            `[${tag}] ℹ️ 无 breakdown，仅能参考光缆加成 +${cable}，本次实得 ${
+              gained == null ? '未知' : gained + ' 分'
+            }`
+          )
         }
         if (!alreadyCheckedIn && Number(streak) === 0) {
           anomalies.push({
@@ -497,6 +709,12 @@ const glados = async () => {
   console.log(`📊 统计结果：成功 ${successCount} 个 | 失败 ${failCount} 个`)
   if (criticalAnomalies > 0) {
     console.error(`🚨 共检出 ${criticalAnomalies} 项严重异常，本次任务标记为失败`)
+    process.exitCode = 1
+  }
+  // 只要有一个账号没签上，本次运行就必须标红。
+  // 否则「两个账号全失败」也会显示 success —— 这正是漏签长期无人察觉的原因之一。
+  if (failCount > 0) {
+    console.error(`🚨 ${failCount} 个账号签到失败，本次任务标记为失败`)
     process.exitCode = 1
   }
   return notice
@@ -631,14 +849,188 @@ const notify = async (notice) => {
   console.log('\n========== 通知推送模块结束 ==========')
 }
 
+// ========== 漏签核查（watchdog） ==========
+// 为什么单独做这一层：
+//   签到链路上任何一环无声失败，结果都是「今天没签到」而没有任何提示
+//   （2026-11-13 就是 GitHub 直接丢掉了 schedule，job 没启动，自然没有通知）。
+// 判定依据只认一件事：积分流水里有没有「今天」的记录。
+//   不认 /api/user/status 的字段，也不认签到接口的 code——两者都出现过
+//   「看起来成功、实际没有记一笔」的情况。
+const fetchJson = async (url, headers) => {
+  const res = await fetch(url, { method: 'GET', headers })
+  if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
+  return res.json()
+}
+
+// 返回 { ok, recorded, leftDays, points, streak, error }
+const inspectAccount = async (account, accountNo, domain) => {
+  const tag = `[核查] 账号 ${accountNo}|${account.envName}`
+  const headers = { ...buildBrowserHeaders(account.ua, domain), cookie: account.cookie }
+  const out = { ok: false, recorded: null, leftDays: null, points: null, streak: null, error: null }
+  try {
+    const status = await fetchJson(`https://${domain}/api/user/status`, headers)
+    if (status?.code !== 0) {
+      throw new Error(`登录状态异常: ${status?.message || '未知错误'} (code=${status?.code})`)
+    }
+    out.leftDays = Number(status?.data?.leftDays)
+
+    const pts = await fetchJson(`https://${domain}/api/user/points`, headers)
+    if (pts?.code !== 0) {
+      throw new Error(`积分接口异常: ${pts?.message || '未知错误'} (code=${pts?.code})`)
+    }
+    out.points = Number(pts?.points) || 0
+    out.streak = Number(pts?.streak) || 0
+    const history = pts?.history || pts?.list || []
+    out.recorded = hasRecordToday(history)
+    out.ok = true
+    console.log(
+      `${tag} 剩余 ${out.leftDays} 天 | 积分 ${out.points} | 连续 ${out.streak} 天 | ` +
+        `今日流水: ${out.recorded === true ? '有' : out.recorded === false ? '无' : '无法解析'}`
+    )
+  } catch (err) {
+    out.error = err.message
+    console.error(`${tag} ❌ ${err.message}`)
+  }
+  return out
+}
+
+// 去重：本次核查有两条 cron（22:40 / 23:20）互相兜底，但正常情况下两条都会跑。
+// 若前一条已经成功跑过并作出判断，后一条不再重复提醒，避免一天收到两条同样的消息。
+const hasEarlierWatchdogRunToday = async () => {
+  const token = process.env.GITHUB_TOKEN
+  const repo = process.env.GITHUB_REPOSITORY
+  if (!token || !repo) return false
+  try {
+    const dayStart = `${todayBeijing()}T00:00:00+08:00`
+    const q =
+      `https://api.github.com/repos/${repo}/actions/workflows/` +
+      `${process.env.WATCHDOG_WORKFLOW || 'watchdog.yml'}/runs` +
+      `?created=${encodeURIComponent('>=' + dayStart)}&per_page=30`
+    const res = await fetch(q, {
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        'user-agent': 'glados-watchdog',
+      },
+    })
+    if (!res.ok) {
+      console.log(`ℹ️  查询历史核查记录失败（HTTP ${res.status}），按「无历史记录」处理`)
+      return false
+    }
+    const data = await res.json()
+    const runs = Array.isArray(data?.workflow_runs) ? data.workflow_runs : []
+    const others = runs.filter(
+      (r) => String(r.id) !== String(process.env.GITHUB_RUN_ID) && r.conclusion === 'success'
+    )
+    if (others.length) {
+      console.log(
+        `ℹ️  今天已有 ${others.length} 次核查成功执行（run ${others[others.length - 1].id}），本次不重复提醒`
+      )
+      return true
+    }
+    return false
+  } catch (err) {
+    console.log(`ℹ️  查询历史核查记录异常（${err.message}），按「无历史记录」处理`)
+    return false
+  }
+}
+
+const watchdog = async () => {
+  console.log('========== 漏签核查开始 ==========')
+  const domain = process.env.DOMAIN || 'glados.cloud'
+  const accounts = collectAccounts()
+  if (!accounts.length) {
+    console.log('⚠️  未配置任何账号，核查跳过')
+    return
+  }
+  const missing = [] // 确定没签的
+  const unknown = [] // 判定不了或查询失败的
+  const fine = []
+
+  for (const [index, account] of accounts.entries()) {
+    const accountNo = index + 1
+    const r = await inspectAccount(account, accountNo, domain)
+    const item = { accountNo, envName: account.envName, ...r }
+    if (r.error) unknown.push(item)
+    else if (r.recorded === false) missing.push(item)
+    else if (r.recorded === null) unknown.push(item)
+    else fine.push(item)
+  }
+
+  console.log(
+    `\n📊 核查结果：已签到 ${fine.length} | 漏签 ${missing.length} | 无法判定 ${unknown.length}`
+  )
+
+  if (missing.length === 0 && unknown.length === 0) {
+    console.log('✅ 全部账号今日已签到，无需提醒')
+    return
+  }
+
+  // 只在「有问题」时推送：正常时保持静默，避免每天多一条噪声消息
+  if (await hasEarlierWatchdogRunToday()) {
+    console.log('ℹ️  本次为当日重复核查，跳过提醒（问题已由前一次核查报出）')
+    if (missing.length) process.exitCode = 1
+    return
+  }
+
+  const now = new Date(Date.now() + BEIJING_OFFSET_MS).toISOString()
+  const stamp = `${now.slice(0, 10)} ${now.slice(11, 16)}`
+  const notice = [
+    missing.length
+      ? `🚨 GLaDOS 漏签提醒（${missing.length} 个账号未签）`
+      : '⚠️ GLaDOS 签到状态无法确认',
+    `核查时间: ${stamp}（北京时间）`,
+  ]
+
+  for (const it of missing) {
+    notice.push(
+      `账号${it.accountNo}(${it.envName}): **今日无签到记录** | 剩余 ${it.leftDays ?? '?'} 天 | ` +
+        `积分 ${it.points ?? '?'} | 连续 ${it.streak ?? '?'} 天`
+    )
+  }
+  for (const it of unknown) {
+    notice.push(
+      `账号${it.accountNo}(${it.envName}): 无法判定${it.error ? `（${it.error}）` : '（流水结构异常）'}`
+    )
+  }
+  notice.push('请到网页端手动签到一次，避免连续天数中断：https://glados.cloud/console/checkin')
+  if (process.env.GITHUB_RUN_ID) {
+    notice.push(`运行详情: https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`)
+  }
+
+  const dryRun = String(process.env.WATCHDOG_DRY_RUN || '').toLowerCase() === 'true'
+  if (dryRun) {
+    console.log('🧪 DRY RUN：以下内容仅打印，不实际推送')
+    console.log('———————— 通知内容 ————————')
+    notice.forEach((l) => console.log('  ' + l))
+    console.log('————————————————————————')
+    if (missing.length) process.exitCode = 1
+    return
+  }
+
+  await notify(notice)
+  // 用非零退出码把这次运行标红，让「漏签」在 Actions 里也一眼可见
+  if (missing.length) process.exitCode = 1
+}
+
 // ========== 主入口 ==========
 const main = async () => {
+  await waitForWindow()
   const notice = await glados()
   await notify(notice)
   console.log('\n🎉 全部任务执行完毕')
 }
 
-main().catch((err) => {
-  console.error('❌ 全局未捕获错误:', err)
-  process.exit(1)
-})
+const isWatchdog = process.argv.includes('--watchdog')
+
+if (isWatchdog) {
+  watchdog().catch((err) => {
+    console.error('❌ 核查任务未捕获错误:', err)
+    process.exit(1)
+  })
+} else {
+  main().catch((err) => {
+    console.error('❌ 全局未捕获错误:', err)
+    process.exit(1)
+  })
+}
